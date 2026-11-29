@@ -89,7 +89,8 @@ const pushRoom = r => bcast(r, { t: 'room', room: pubRoom(r) });
 function leaveRoom(p, kicked) {
   const r = p.room && rooms.get(p.room); p.room = null; if (!r) return;
   r.members = r.members.filter(x => x !== p.pid); r.alive && r.alive.delete(p.pid);
-  if (r.status === 'playing') bcast(r, { t: 'gone', pid: p.pid });
+  if (r.status === 'playing' && !p.goneSent) bcast(r, { t: 'gone', pid: p.pid });
+  p.goneSent = false;
   if (!r.members.length) { rooms.delete(r.id); return; }
   if (r.leader === p.pid) r.leader = r.members.find(x => { const q = players.get(x); return q && q.c; }) || r.members[0];
   pushRoom(r);
@@ -97,7 +98,7 @@ function leaveRoom(p, kicked) {
 function onClose(c) {
   const p = c.p; if (!p || p.c !== c) return; p.c = null; p.last = Date.now();
   const r = p.room && rooms.get(p.room);
-  if (r && r.status === 'playing') { bcast(r, { t: 'gone', pid: p.pid }); } else if (r) pushRoom(r);
+  if (r && r.status === 'playing') { p.goneSent = true; bcast(r, { t: 'gone', pid: p.pid }); } else if (r) pushRoom(r);
   /* mantém a vaga 60 s para reconectar na sala de espera; em partida sai já */
   setTimeout(() => { if (!p.c && players.get(p.pid) === p) { leaveRoom(p); players.delete(p.pid); } }, r && r.status === 'playing' ? 1000 : 60000);
 }
@@ -105,12 +106,14 @@ function onClose(c) {
 /* ---------- mensagens ---------- */
 function onMsg(c, m) {
   if (m.t === 'hello') {
-    let p = m.pid && players.get(m.pid);
-    if (p && p.token === m.token) { if (p.c && p.c !== c) try { p.c.socket.destroy(); } catch (e) {} }
+    let p = m.pid && players.get(m.pid), resumed = false;
+    if (p && p.token === m.token) { resumed = true; if (p.c && p.c !== c) try { p.c.socket.destroy(); } catch (e) {} }
     else { p = { pid: rid(6), token: rid(12), room: null }; players.set(p.pid, p); }
-    p.c = c; c.p = p; p.name = cleanName(m.name); p.lvl = Math.max(1, Math.min(999, num(m.lvl, 1) | 0));
+    p.c = c; c.p = p; p.goneSent = false; p.name = cleanName(m.name); p.lvl = Math.max(1, Math.min(999, num(m.lvl, 1) | 0));
     tx(c, { t: 'welcome', pid: p.pid, token: p.token, maxRoom: MAX_ROOM, maps: MAPS });
-    const r = p.room && rooms.get(p.room); if (r) pushRoom(r);
+    const r = p.room && rooms.get(p.room);
+    if (r) pushRoom(r);
+    else if (m.pid && !resumed) tx(c, { t: 'left' });   /* sessão antiga expirou: o cliente limpa a sala local */
     return;
   }
   const p = c.p; if (!p) return;
