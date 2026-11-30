@@ -1,4 +1,4 @@
-/* BLOXFIRE SERVER — salas multiplayer + contas. Node >= 18, SEM dependências (WebSocket próprio).
+/* BLOXFIRE SERVER — jogo (public/) + salas multiplayer + contas. Node >= 18, SEM dependências (WebSocket próprio).
    Uso: node server.js   (porta = process.env.PORT || 8080)                                      */
 const http = require('http'), crypto = require('crypto'), fs = require('fs'), path = require('path');
 const PORT = process.env.PORT || 8080;
@@ -12,64 +12,90 @@ try { accts = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch (e) {}
 let dirty = false;
 setInterval(() => { if (!dirty) return; dirty = false; try { fs.writeFileSync(DATA_FILE, JSON.stringify(accts)); } catch (e) {} }, 15000);
 
-/* ---------- HTTP (saúde) ---------- */
-/* ---------- Firebase Admin (login Google + Firestore). Sem FIREBASE_SERVICE_ACCOUNT o resto do servidor funciona igual. ---------- */
-const zlib = require('zlib');
-const bfMod = require('./bloxfire-firebase');
-let bf = null;
-try {
-  if (process.env.FIREBASE_SERVICE_ACCOUNT) {
-    const admin = require('firebase-admin');
-    admin.initializeApp({ credential: admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)) });
-    bf = bfMod({ admin }); console.log('Firebase Admin ativo (projeto ' + admin.app().options.credential.projectId + ')');
-  } else console.warn('AVISO: FIREBASE_SERVICE_ACCOUNT não definida — /api/sync desativado.');
-} catch (e) { console.error('Firebase Admin falhou:', e.message); }
-
-/* ---------- ficheiros estáticos (public/): o jogo é servido em / ---------- */
+/* ---------- HTTP: jogo (pasta public/) + saúde ---------- */
+const zlib = require('zlib'), https = require('https');
 const PUB = path.join(__dirname, 'public');
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.ico': 'image/x-icon', '.mp3': 'audio/mpeg', '.woff2': 'font/woff2' };
-const gz = new Map();
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.map': 'application/json', '.txt': 'text/plain; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif', '.ico': 'image/x-icon',
+  '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.wav': 'audio/wav', '.mp4': 'video/mp4', '.webm': 'video/webm',
+  '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.otf': 'font/otf', '.wasm': 'application/wasm', '.glb': 'model/gltf-binary', '.webmanifest': 'application/manifest+json'
+};
+const GZ = /^\.(html|htm|js|mjs|css|json|svg|txt|map|wasm|webmanifest)$/;
+const gz = new Map();                                   // ficheiro -> {m, buf} (comprime uma vez)
 function gzipped(file, st) {
   let c = gz.get(file);
   if (!c || c.m !== st.mtimeMs) { c = { m: st.mtimeMs, buf: zlib.gzipSync(fs.readFileSync(file), { level: 6 }) }; gz.set(file, c); }
   return c.buf;
 }
+/* Linux distingue maiúsculas/minúsculas (Index.html ≠ index.html): se o caminho exato não existir, procura sem diferenciar. */
+function resolveCI(rel) {
+  let cur = PUB;
+  for (const seg of rel.split('/').filter(Boolean)) {
+    let next = path.join(cur, seg);
+    if (!fs.existsSync(next)) {
+      let hit; try { hit = fs.readdirSync(cur).find(n => n.toLowerCase() === seg.toLowerCase()); } catch (e) {}
+      if (!hit) return null; next = path.join(cur, hit);
+    }
+    cur = next;
+  }
+  return cur;
+}
 function serveStatic(req, res, urlPath) {
   let rel; try { rel = decodeURIComponent(urlPath); } catch (e) { return false; }
-  if (rel.includes('\0') || /(^|\/)\./.test(rel)) return false;
-  if (rel.endsWith('/')) rel += 'index.html';
-  const file = path.normalize(path.join(PUB, rel));
-  if (!file.startsWith(PUB + path.sep)) return false;
+  if (rel.includes('\0') || rel.includes('\\') || /(^|\/)\.\.?(\/|$)/.test(rel) || /\/\.[^/]/.test(rel)) return false;   // sem '..', '\' nem ficheiros ocultos
+  let file = resolveCI(rel);
+  if (!file) return false;
   let st; try { st = fs.statSync(file); } catch (e) { return false; }
-  if (!st.isFile()) return false;
+  if (st.isDirectory()) { file = resolveCI(rel.replace(/\/?$/, '/') + 'index.html'); if (!file) return false; try { st = fs.statSync(file); } catch (e) { return false; } }
+  if (!st.isFile() || (file !== PUB && !file.startsWith(PUB + path.sep))) return false;
   const ext = path.extname(file).toLowerCase();
-  const h = { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' };
-  if (/^\.(html|js|css|json|svg)$/.test(ext) && /\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+  const h = { 'Content-Type': MIME[ext] || 'application/octet-stream', 'X-Content-Type-Options': 'nosniff',
+              'Cache-Control': /^\.(html|htm|js|mjs|css|json)$/.test(ext) ? 'no-cache' : 'public, max-age=86400' };
+  if (GZ.test(ext) && /\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
     const b = gzipped(file, st); h['Content-Encoding'] = 'gzip'; h['Vary'] = 'Accept-Encoding'; h['Content-Length'] = b.length;
     res.writeHead(200, h); res.end(req.method === 'HEAD' ? undefined : b); return true;
   }
   h['Content-Length'] = st.size; res.writeHead(200, h);
-  if (req.method === 'HEAD') res.end(); else fs.createReadStream(file).pipe(res);
+  if (req.method === 'HEAD') res.end(); else fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
   return true;
 }
-const jsonRes = (res, code, o) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(o)); };
+const jsonRes = (res, code, o) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(o)); };
+const statusText = res => { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' }); res.end('BLOXFIRE server online · salas: ' + rooms.size + ' · jogadores: ' + players.size); };
+
+/* Login Google no próprio domínio (Android): reencaminha /__/auth/* para o Firebase. Só módulos nativos. */
+const FB_HOST = 'bloxfiree-a35aa.firebaseapp.com';
+function proxyAuth(req, res) {
+  const p = https.request({ hostname: FB_HOST, path: req.url, method: req.method, headers: Object.assign({}, req.headers, { host: FB_HOST }) },
+    r => { res.writeHead(r.statusCode, r.headers); r.pipe(res); });
+  p.on('error', () => { try { jsonRes(res, 502, { ok: false }); } catch (e) {} });
+  req.pipe(p);
+}
+/* Firebase Admin (/api/sync) é OPCIONAL: só liga se existir FIREBASE_SERVICE_ACCOUNT e os módulos estiverem instalados. */
+let bf = null;
+try {
+  if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+    const admin = require('firebase-admin');
+    admin.initializeApp({ credential: admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)) });
+    bf = require('./bloxfire-firebase')({ admin });
+  }
+} catch (e) { console.warn('Firebase Admin desativado:', e.message); }
 
 const server = http.createServer(async (req, res) => {
   try {
     const u = (req.url || '/').split('?')[0];
-    if (u.startsWith('/__/auth/') || u === '/__/firebase/init.json') return bfMod.proxyAuth(req, res);   // login Google no próprio domínio
+    if (u.startsWith('/__/auth/') || u === '/__/firebase/init.json') return proxyAuth(req, res);
     if (u.startsWith('/api/')) {
-      if (!bf) return jsonRes(res, 503, { ok: false, error: 'firebase-not-configured' });
-      if (await bf(req, res)) return;
-      return jsonRes(res, 404, { ok: false });
+      if (bf && await bf(req, res)) return;
+      return jsonRes(res, bf ? 404 : 503, { ok: false, error: bf ? 'not-found' : 'firebase-not-configured' });
     }
-    /* estado do servidor em texto: /health, /status e o "acordar" do jogo (fetch a / sem navegar) */
-    if (u === '/health' || u === '/status' || ((u === '/' || u === '/index.html') && req.headers['sec-fetch-dest'] === 'empty')) {
-      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
-      return res.end('BLOXFIRE server online · salas: ' + rooms.size + ' · jogadores: ' + players.size);
-    }
-    if ((req.method === 'GET' || req.method === 'HEAD') && serveStatic(req, res, u)) return;
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Não encontrado');
+    /* estado em texto: /health, /status e o "acordar" que o jogo faz com fetch a / (não navegação) */
+    if (u === '/health' || u === '/status' || ((u === '/' || u === '/index.html') && req.headers['sec-fetch-dest'] === 'empty')) return statusText(res);
+    if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { Allow: 'GET, HEAD' }); return res.end(); }
+    if (serveStatic(req, res, u)) return;
+    const msg = (u === '/' && !resolveCI('/index.html')) ? 'public/index.html não encontrado no servidor (verifique a pasta public/ no repositório).' : 'Não encontrado';
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end(msg);
   } catch (e) { console.error('[http]', e); try { res.writeHead(500); res.end('erro'); } catch (_) {} }
 });
 
@@ -144,7 +170,8 @@ const pushRoom = r => bcast(r, { t: 'room', room: pubRoom(r) });
 function leaveRoom(p, kicked) {
   const r = p.room && rooms.get(p.room); p.room = null; if (!r) return;
   r.members = r.members.filter(x => x !== p.pid); r.alive && r.alive.delete(p.pid);
-  if (r.status === 'playing') bcast(r, { t: 'gone', pid: p.pid });
+  if (r.status === 'playing' && !p.goneSent) bcast(r, { t: 'gone', pid: p.pid });
+  p.goneSent = false;
   if (!r.members.length) { rooms.delete(r.id); return; }
   if (r.leader === p.pid) r.leader = r.members.find(x => { const q = players.get(x); return q && q.c; }) || r.members[0];
   pushRoom(r);
@@ -152,7 +179,7 @@ function leaveRoom(p, kicked) {
 function onClose(c) {
   const p = c.p; if (!p || p.c !== c) return; p.c = null; p.last = Date.now();
   const r = p.room && rooms.get(p.room);
-  if (r && r.status === 'playing') { bcast(r, { t: 'gone', pid: p.pid }); } else if (r) pushRoom(r);
+  if (r && r.status === 'playing') { p.goneSent = true; bcast(r, { t: 'gone', pid: p.pid }); } else if (r) pushRoom(r);
   /* mantém a vaga 60 s para reconectar na sala de espera; em partida sai já */
   setTimeout(() => { if (!p.c && players.get(p.pid) === p) { leaveRoom(p); players.delete(p.pid); } }, r && r.status === 'playing' ? 1000 : 60000);
 }
@@ -160,12 +187,14 @@ function onClose(c) {
 /* ---------- mensagens ---------- */
 function onMsg(c, m) {
   if (m.t === 'hello') {
-    let p = m.pid && players.get(m.pid);
-    if (p && p.token === m.token) { if (p.c && p.c !== c) try { p.c.socket.destroy(); } catch (e) {} }
+    let p = m.pid && players.get(m.pid), resumed = false;
+    if (p && p.token === m.token) { resumed = true; if (p.c && p.c !== c) try { p.c.socket.destroy(); } catch (e) {} }
     else { p = { pid: rid(6), token: rid(12), room: null }; players.set(p.pid, p); }
-    p.c = c; c.p = p; p.name = cleanName(m.name); p.lvl = Math.max(1, Math.min(999, num(m.lvl, 1) | 0));
+    p.c = c; c.p = p; p.goneSent = false; p.name = cleanName(m.name); p.lvl = Math.max(1, Math.min(999, num(m.lvl, 1) | 0));
     tx(c, { t: 'welcome', pid: p.pid, token: p.token, maxRoom: MAX_ROOM, maps: MAPS });
-    const r = p.room && rooms.get(p.room); if (r) pushRoom(r);
+    const r = p.room && rooms.get(p.room);
+    if (r) pushRoom(r);
+    else if (m.pid && !resumed) tx(c, { t: 'left' });   /* sessão antiga expirou: o cliente limpa a sala local */
     return;
   }
   const p = c.p; if (!p) return;
@@ -233,4 +262,9 @@ function onMsg(c, m) {
     }
   }
 }
-server.listen(PORT, () => console.log('BLOXFIRE server na porta ' + PORT));
+server.listen(PORT, () => {
+  console.log('BLOXFIRE server na porta ' + PORT);
+  const idx = resolveCI('/index.html');
+  if (!idx) console.warn('AVISO: ' + path.join(PUB, 'index.html') + ' não existe — / vai dar 404.');
+  else { console.log('Jogo em ' + idx); fs.stat(idx, (e, st) => { if (!e) zlib.gzip(fs.readFileSync(idx), { level: 6 }, (er, b) => { if (!er) gz.set(idx, { m: st.mtimeMs, buf: b }); }); }); }   // pré-comprime sem bloquear
+});
