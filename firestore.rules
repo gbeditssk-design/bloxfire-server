@@ -1,0 +1,19 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Perfil/carteira/inventário do jogador.
+    // O jogador SÓ PODE LER o próprio documento.
+    // Toda escrita (diamantes, ouro, patente, itens, compras) é feita
+    // exclusivamente pelo servidor via Admin SDK, que ignora estas regras.
+    match /players/{uid} {
+      allow read:  if request.auth != null && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    // Tudo o resto fica fechado.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

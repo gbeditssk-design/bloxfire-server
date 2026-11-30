@@ -1,9 +1,17 @@
 {
   "name": "bloxfire-server",
-  "version": "1.0.0",
-  "description": "Servidor de salas multiplayer do BLOXFIRE (WebSocket, sem dependências)",
+  "version": "1.1.0",
+  "description": "BLOXFIRE: servidor de salas multiplayer (WebSocket próprio) + jogo + login Google (Firebase)",
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
+  "scripts": {
+    "build": "esbuild src/firebase-client.js --bundle --format=esm --minify --target=es2019 --outfile=public/firebase-client.js",
+    "start": "node server.js"
+  },
   "engines": { "node": ">=18" },
+  "dependencies": {
+    "esbuild": "0.24.0",
+    "firebase": "10.14.1",
+    "firebase-admin": "12.7.0"
+  },
   "license": "MIT"
 }

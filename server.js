@@ -13,9 +13,64 @@ let dirty = false;
 setInterval(() => { if (!dirty) return; dirty = false; try { fs.writeFileSync(DATA_FILE, JSON.stringify(accts)); } catch (e) {} }, 15000);
 
 /* ---------- HTTP (saúde) ---------- */
-const server = http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
-  res.end('BLOXFIRE server online · salas: ' + rooms.size + ' · jogadores: ' + players.size);
+/* ---------- Firebase Admin (login Google + Firestore). Sem FIREBASE_SERVICE_ACCOUNT o resto do servidor funciona igual. ---------- */
+const zlib = require('zlib');
+const bfMod = require('./bloxfire-firebase');
+let bf = null;
+try {
+  if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+    const admin = require('firebase-admin');
+    admin.initializeApp({ credential: admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)) });
+    bf = bfMod({ admin }); console.log('Firebase Admin ativo (projeto ' + admin.app().options.credential.projectId + ')');
+  } else console.warn('AVISO: FIREBASE_SERVICE_ACCOUNT não definida — /api/sync desativado.');
+} catch (e) { console.error('Firebase Admin falhou:', e.message); }
+
+/* ---------- ficheiros estáticos (public/): o jogo é servido em / ---------- */
+const PUB = path.join(__dirname, 'public');
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.ico': 'image/x-icon', '.mp3': 'audio/mpeg', '.woff2': 'font/woff2' };
+const gz = new Map();
+function gzipped(file, st) {
+  let c = gz.get(file);
+  if (!c || c.m !== st.mtimeMs) { c = { m: st.mtimeMs, buf: zlib.gzipSync(fs.readFileSync(file), { level: 6 }) }; gz.set(file, c); }
+  return c.buf;
+}
+function serveStatic(req, res, urlPath) {
+  let rel; try { rel = decodeURIComponent(urlPath); } catch (e) { return false; }
+  if (rel.includes('\0') || /(^|\/)\./.test(rel)) return false;
+  if (rel.endsWith('/')) rel += 'index.html';
+  const file = path.normalize(path.join(PUB, rel));
+  if (!file.startsWith(PUB + path.sep)) return false;
+  let st; try { st = fs.statSync(file); } catch (e) { return false; }
+  if (!st.isFile()) return false;
+  const ext = path.extname(file).toLowerCase();
+  const h = { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' };
+  if (/^\.(html|js|css|json|svg)$/.test(ext) && /\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+    const b = gzipped(file, st); h['Content-Encoding'] = 'gzip'; h['Vary'] = 'Accept-Encoding'; h['Content-Length'] = b.length;
+    res.writeHead(200, h); res.end(req.method === 'HEAD' ? undefined : b); return true;
+  }
+  h['Content-Length'] = st.size; res.writeHead(200, h);
+  if (req.method === 'HEAD') res.end(); else fs.createReadStream(file).pipe(res);
+  return true;
+}
+const jsonRes = (res, code, o) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(o)); };
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const u = (req.url || '/').split('?')[0];
+    if (u.startsWith('/__/auth/') || u === '/__/firebase/init.json') return bfMod.proxyAuth(req, res);   // login Google no próprio domínio
+    if (u.startsWith('/api/')) {
+      if (!bf) return jsonRes(res, 503, { ok: false, error: 'firebase-not-configured' });
+      if (await bf(req, res)) return;
+      return jsonRes(res, 404, { ok: false });
+    }
+    /* estado do servidor em texto: /health, /status e o "acordar" do jogo (fetch a / sem navegar) */
+    if (u === '/health' || u === '/status' || ((u === '/' || u === '/index.html') && req.headers['sec-fetch-dest'] === 'empty')) {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+      return res.end('BLOXFIRE server online · salas: ' + rooms.size + ' · jogadores: ' + players.size);
+    }
+    if ((req.method === 'GET' || req.method === 'HEAD') && serveStatic(req, res, u)) return;
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Não encontrado');
+  } catch (e) { console.error('[http]', e); try { res.writeHead(500); res.end('erro'); } catch (_) {} }
 });
 
 /* ---------- WebSocket mínimo (RFC 6455) ---------- */
@@ -89,8 +144,7 @@ const pushRoom = r => bcast(r, { t: 'room', room: pubRoom(r) });
 function leaveRoom(p, kicked) {
   const r = p.room && rooms.get(p.room); p.room = null; if (!r) return;
   r.members = r.members.filter(x => x !== p.pid); r.alive && r.alive.delete(p.pid);
-  if (r.status === 'playing' && !p.goneSent) bcast(r, { t: 'gone', pid: p.pid });
-  p.goneSent = false;
+  if (r.status === 'playing') bcast(r, { t: 'gone', pid: p.pid });
   if (!r.members.length) { rooms.delete(r.id); return; }
   if (r.leader === p.pid) r.leader = r.members.find(x => { const q = players.get(x); return q && q.c; }) || r.members[0];
   pushRoom(r);
@@ -98,7 +152,7 @@ function leaveRoom(p, kicked) {
 function onClose(c) {
   const p = c.p; if (!p || p.c !== c) return; p.c = null; p.last = Date.now();
   const r = p.room && rooms.get(p.room);
-  if (r && r.status === 'playing') { p.goneSent = true; bcast(r, { t: 'gone', pid: p.pid }); } else if (r) pushRoom(r);
+  if (r && r.status === 'playing') { bcast(r, { t: 'gone', pid: p.pid }); } else if (r) pushRoom(r);
   /* mantém a vaga 60 s para reconectar na sala de espera; em partida sai já */
   setTimeout(() => { if (!p.c && players.get(p.pid) === p) { leaveRoom(p); players.delete(p.pid); } }, r && r.status === 'playing' ? 1000 : 60000);
 }
@@ -106,14 +160,12 @@ function onClose(c) {
 /* ---------- mensagens ---------- */
 function onMsg(c, m) {
   if (m.t === 'hello') {
-    let p = m.pid && players.get(m.pid), resumed = false;
-    if (p && p.token === m.token) { resumed = true; if (p.c && p.c !== c) try { p.c.socket.destroy(); } catch (e) {} }
+    let p = m.pid && players.get(m.pid);
+    if (p && p.token === m.token) { if (p.c && p.c !== c) try { p.c.socket.destroy(); } catch (e) {} }
     else { p = { pid: rid(6), token: rid(12), room: null }; players.set(p.pid, p); }
-    p.c = c; c.p = p; p.goneSent = false; p.name = cleanName(m.name); p.lvl = Math.max(1, Math.min(999, num(m.lvl, 1) | 0));
+    p.c = c; c.p = p; p.name = cleanName(m.name); p.lvl = Math.max(1, Math.min(999, num(m.lvl, 1) | 0));
     tx(c, { t: 'welcome', pid: p.pid, token: p.token, maxRoom: MAX_ROOM, maps: MAPS });
-    const r = p.room && rooms.get(p.room);
-    if (r) pushRoom(r);
-    else if (m.pid && !resumed) tx(c, { t: 'left' });   /* sessão antiga expirou: o cliente limpa a sala local */
+    const r = p.room && rooms.get(p.room); if (r) pushRoom(r);
     return;
   }
   const p = c.p; if (!p) return;
