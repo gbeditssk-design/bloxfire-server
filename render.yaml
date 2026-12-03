@@ -1,13 +1,31 @@
 services:
   - type: web
-    name: bloxfire-server
+    name: bloxfire-admin
     runtime: node
     plan: free
     buildCommand: npm install
     startCommand: npm start
-    healthCheckPath: /health
+    healthCheckPath: /healthz
     envVars:
-      - key: NODE_VERSION
-        value: 20
-      - key: FIREBASE_SERVICE_ACCOUNT
+      - key: NODE_ENV
+        value: production
+      - key: FIREBASE_SERVICE_ACCOUNT_BASE64
         sync: false
+      - key: WEB_FIREBASE_API_KEY
+        value: AIzaSyBCIjmcMxQvzfGe74Iok9Lnm4U1QSoBQcM
+      - key: WEB_FIREBASE_AUTH_DOMAIN
+        value: bloxfiree-a35aa.firebaseapp.com
+      - key: WEB_FIREBASE_PROJECT_ID
+        value: bloxfiree-a35aa
+      - key: WEB_FIREBASE_APP_ID
+        value: 1:602255167534:web:92ce923269205589c48fbf
+      - key: GAME_PLAYERS_COLLECTION
+        value: players
+      - key: GAME_PLAYER_ID_MODE
+        value: docId
+      - key: GAME_FIELD_NAME
+        value: name
+      - key: GAME_FIELD_DIAMONDS
+        value: diamonds
+      - key: GAME_FIELD_SKINS
+        value: skins

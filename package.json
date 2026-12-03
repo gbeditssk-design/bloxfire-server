@@ -1,16 +1,25 @@
 {
-  "name": "bloxfire-server",
-  "version": "1.1.0",
-  "description": "Servidor de salas multiplayer do BLOXFIRE (WebSocket, sem dependências)",
-  "main": "server.js",
-  "scripts": {
-    "start": "node server.js"
-  },
+  "name": "bloxfire-admin",
+  "version": "1.0.0",
+  "description": "Painel externo de administração do jogo BLOXFIRE",
+  "main": "server/index.js",
+  "private": true,
   "engines": {
     "node": ">=18"
   },
-  "license": "MIT",
+  "scripts": {
+    "prestart": "node -e \"const f=require('fs');const need=['server/index.js','server/config.js','public/index.html'];const miss=need.filter(x=>!f.existsSync(x));if(miss.length){console.error('ERRO: ficheiros em falta em '+process.cwd()+': '+miss.join(', ')+'. O package.json tem de estar na mesma pasta que server/. No Render, define Root Directory para a pasta que contem o package.json.');process.exit(1)}\"",
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "create-owner": "node scripts/create-owner.js",
+    "seed-demo": "node scripts/seed-demo.js"
+  },
   "dependencies": {
-    "firebase-admin": "12.7.0"
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "express-rate-limit": "^7.4.0",
+    "firebase-admin": "^12.7.0",
+    "helmet": "^7.1.0"
   }
 }
